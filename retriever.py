@@ -78,28 +78,52 @@ def retrieve(query: str, domain: str, top_k: int = TOP_K) -> list[dict]:
             "score":   round(1 - vec_results["distances"][0][i], 4),
         }
 
+   
+    
     # BM25 Search
     bm25_model, bm25_chunks = _load_bm25()
-    bm25_ids   = []
+    bm25_ids = []
     bm25_lookup = {}
 
     if bm25_model:
         query_tokens = _tokenise(query)
-        scores       = bm25_model.get_scores(query_tokens)
+        scores = bm25_model.get_scores(query_tokens)
 
-        # Get top results from same domain only
+        # Generate correct ChromaDB IDs using local chunk positions
+        source_counts = {}
+        chunk_ids = []
+
+        for chunk in bm25_chunks:
+            source = chunk["source"]
+            stem = Path(source).stem.replace(" ", "_")
+
+            local_idx = source_counts.get(source, 0)
+            chunk_ids.append(f"{stem}_chunk_{local_idx}")
+
+            source_counts[source] = local_idx + 1
+
+        # Get top results from the requested domain
         domain_indices = [
-            i for i, c in enumerate(bm25_chunks) if c["domain"] == domain
+            i for i, c in enumerate(bm25_chunks)
+            if c["domain"] == domain
         ]
-        ranked = sorted(domain_indices, key=lambda i: scores[i], reverse=True)
+
+        ranked = sorted(
+            domain_indices,
+            key=lambda i: scores[i],
+            reverse=True
+        )
 
         for idx in ranked[: top_k * 2]:
-            chunk  = bm25_chunks[idx]
-            stem   = Path(chunk["source"]).stem.replace(" ", "_")
-            # Reconstruct the same ID format used in ingest.py
-            cid    = f"{stem}_chunk_{idx}"
+            chunk = bm25_chunks[idx]
+            cid = chunk_ids[idx]
+
             bm25_ids.append(cid)
-            bm25_lookup[cid] = {**chunk, "score": float(scores[idx])}
+            bm25_lookup[cid] = {
+                **chunk,
+                "score": float(scores[idx])
+            }
+
 
     # RRF merge 
     merged_ids = _rrf(vec_ids, bm25_ids)

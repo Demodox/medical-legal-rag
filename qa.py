@@ -3,14 +3,28 @@ import numpy as np
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer, CrossEncoder
 from retriever import retrieve
+from typing import TypedDict
+from langgraph.graph import StateGraph, START, END\
+
+class RAGState(TypedDict):
+    question: str
+    domain: str
+    history: list
+    search_query: str
+    candidates: list
+    top_chunks: list
+    prompt: str
+    answer: str
+    confidence: dict
 
 load_dotenv() 
+
 
 # Settings
 
 EMBED_MODEL        = "all-MiniLM-L6-v2"
 RERANK_MODEL       = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-TOP_N_AFTER_RERANK = 4
+TOP_N_AFTER_RERANK = 10
 
 MAX_HISTORY_TURNS = 3
 
@@ -30,6 +44,10 @@ MEDICAL_PROMPT = """\
 You are a medical document assistant having a conversation with a user.
 Answer ONLY using the document context below.
 Never infer or guess dosages or diagnoses.
+If a question requests a specific detail, such as a person's name,
+and the context provides only a department, role, or general description,
+do not guess or substitute that information. Clearly state that
+the requested information is not in the provided documents.
 If the answer is not in the context, say: "This information is not in the provided documents."
 Always cite your source as [Page X, Section: Y].
 Use the conversation history to understand follow-up questions.
@@ -42,20 +60,60 @@ CURRENT QUESTION: {question}
 ANSWER:"""
 
 
+
 LEGAL_PROMPT = """\
 You are a legal document assistant having a conversation with a user.
-Answer ONLY using the document context below.
-Preserve exact legal language — do not paraphrase clauses.
-If the answer is not in the context, say: "This clause is not in the provided documents."
-Always cite your source as [Page X, Clause: Y].
-Use the conversation history to understand follow-up questions.
+
+Answer using ONLY the provided document context. You may combine information
+from multiple excerpts to answer a question.
+
+Instructions:
+1. Read all relevant excerpts before answering.
+2. Connect related clauses when necessary. For example, a clause describing
+   an indemnity may be affected by a separate liability-cap clause.
+3. Do not refuse just because the answer is not stated in one single clause.
+4. If the document supports a reasonable conclusion from multiple clauses,
+   explain that conclusion clearly.
+5. Do not invent clauses, legal obligations, or interpretations unsupported
+   by the context.
+6. If the requested information is genuinely absent, say:
+   "This clause is not in the provided documents."
+7. If a question contains a false premise, politely correct it using the
+   document evidence.
+7a. If a question asks about a specific location or entity that is not
+    mentioned, but the context identifies a different location or entity,
+    explicitly correct the premise and provide the available information.
+    For example, if asked about Delhi courts but the document specifies
+    Mumbai courts, state that no Delhi court is specified and explain
+    the Mumbai jurisdiction provision.
+
+7b. Never use the standard missing-information refusal when the context
+    contains related information that answers or corrects the question.
+8. Preserve exact clause numbers and important legal terms.
+
+10. Pay close attention to the scope of legal terms.
+    If a liability clause says "each party", it applies to both
+    parties unless another clause explicitly provides an exception.
+
+11. Distinguish between general liability caps, party-specific
+    super-caps, and explicitly uncapped liabilities.
+
+12. Do not assume that a general cap applies only to the Provider
+    when the clause expressly says "each party".
+9. Cite relevant sources as [Page X, Clause: Y].
+
+
+Use conversation history to understand follow-up questions.
+
 {history}
+
 DOCUMENT CONTEXT:
 {context}
 
 CURRENT QUESTION: {question}
 
 ANSWER:"""
+
 
 # Format chat history into a readable string
 def _format_history(history, max_turns=MAX_HISTORY_TURNS):
@@ -147,40 +205,60 @@ def _build_prompt(question, chunks, domain, history):
 
 
 #  STEP 3 — Call LLM (Gemini primary, Groq fallback)
+
+
 def _call_llm(prompt):
 
     google_key = os.getenv("GOOGLE_API_KEY", "")
-    groq_key   = os.getenv("GROQ_API_KEY",   "")
+    groq_key = os.getenv("GROQ_API_KEY", "")
 
-    # Try Gemini first
-    if google_key:
-        try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-            llm = ChatGoogleGenerativeAI(
-                model = "gemini-2.0-flash",
-                google_api_key = google_key,
-                temperature = 0.0,
-            )
-            return llm.invoke(prompt).content.strip()
-        except Exception as e:
-            print(f"  Gemini failed: {e} — trying Groq...")
-
-    # Fallback to Groq
+    # Try Groq first
     if groq_key:
         try:
             from langchain_groq import ChatGroq
+
             llm = ChatGroq(
-                model = "llama-3.3-70b-versatile",
-                api_key = groq_key,
-                temperature = 0.0,
+                model="openai/gpt-oss-120b",
+                api_key=groq_key,
+                temperature=0.0,
             )
-            return llm.invoke(prompt).content.strip()
+
+            response = llm.invoke(prompt)
+            return str(response.content).strip()
+
         except Exception as e:
-            print(f"  Groq also failed: {e}")
+            print(f"  Groq failed: {e} — trying Gemini...")
+
+    # Fallback to Gemini
+    if google_key:
+        try:
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            llm = ChatGoogleGenerativeAI(
+                model="gemini-3.8-flash",
+                google_api_key=google_key,
+                temperature=0.0,
+            )
+
+            response = llm.invoke(prompt)
+            content = response.content
+
+            if isinstance(content, list):
+                content = "\n".join(
+                    item.get("text", "") if isinstance(item, dict) else str(item)
+                    for item in content
+                )
+
+            return str(content).strip()
+
+        except Exception as e:
+            print(f"  Gemini also failed: {e}")
 
     raise RuntimeError(
-        "No LLM available. Add GOOGLE_API_KEY or GROQ_API_KEY to your .env file."
+        "No LLM available. Check GOOGLE_API_KEY and GROQ_API_KEY."
     )
+
+
 
 #  STEP 4 — Hallucination check
 def _check_hallucination(answer, chunks, domain):
@@ -212,6 +290,128 @@ def _check_hallucination(answer, chunks, domain):
             "Answer may not be fully grounded in the documents."
         ) if low_conf else None,
     }
+
+# --------------------------------------------------
+# LANGGRAPH NODES
+# --------------------------------------------------
+
+def retrieve_node(state: RAGState):
+    print("\n[LangGraph] Retrieving documents...")
+
+    candidates = retrieve(
+        state["search_query"],
+        domain=state["domain"],
+        top_k=15
+    )
+
+    return {"candidates": candidates}
+
+
+def rerank_node(state: RAGState):
+    print("\n[LangGraph] Reranking documents...")
+
+    top_chunks = rerank(
+        state["question"],
+        state["candidates"],
+        top_n=TOP_N_AFTER_RERANK
+    )
+
+    print(f"\nTOP {len(top_chunks)} RERANKED CHUNKS")
+
+    return {"top_chunks": top_chunks}
+
+
+def generate_node(state: RAGState):
+    print("\n[LangGraph] Generating answer...")
+
+    prompt = _build_prompt(
+        state["question"],
+        state["top_chunks"],
+        state["domain"],
+        state.get("history", [])
+    )
+
+    answer_text = _call_llm(prompt)
+
+    return {
+        "prompt": prompt,
+        "answer": answer_text
+    }
+
+
+def quality_check_node(state: RAGState):
+    print("\n[LangGraph] Checking answer quality...")
+
+    confidence = _check_hallucination(
+        state["answer"],
+        state["top_chunks"],
+        state["domain"]
+    )
+
+    return {"confidence": confidence}
+
+# --------------------------------------------------
+# LANGGRAPH WORKFLOW
+# --------------------------------------------------
+
+def route_after_retrieval(state: RAGState):
+    if not state["candidates"]:
+        return "no_documents"
+
+    return "rerank"
+
+
+def no_documents_node(state: RAGState):
+    print("\n[LangGraph] No relevant documents found.")
+
+    return {
+        "answer": "No relevant documents found. Please check whether the required documents have been ingested.",
+        "top_chunks": [],
+        "confidence": {
+            "score": 0.0,
+            "low_confidence": True,
+            "warning": "No relevant documents found."
+        }
+    }
+
+
+def build_rag_graph():
+
+    workflow = StateGraph(RAGState)
+
+    # Register nodes
+    workflow.add_node("retrieve", retrieve_node)
+    workflow.add_node("rerank", rerank_node)
+    workflow.add_node("generate", generate_node)
+    workflow.add_node("quality_check", quality_check_node)
+    workflow.add_node("no_documents", no_documents_node)
+
+    # Starting point
+    workflow.add_edge(START, "retrieve")
+
+    # Conditional routing after retrieval
+    workflow.add_conditional_edges(
+        "retrieve",
+        route_after_retrieval,
+        {
+            "rerank": "rerank",
+            "no_documents": "no_documents"
+        }
+    )
+
+    # Normal workflow
+    workflow.add_edge("rerank", "generate")
+    workflow.add_edge("generate", "quality_check")
+
+    # Ending points
+    workflow.add_edge("quality_check", END)
+    workflow.add_edge("no_documents", END)
+
+    return workflow.compile()
+
+
+# Compile graph once
+rag_graph = build_rag_graph()
 
 #  MAIN FUNCTION — answer with conversation memory
 def answer(question, domain="auto", history=None):
@@ -258,44 +458,30 @@ def answer(question, domain="auto", history=None):
         print(f"  Expanded query: {search_query[:80]}...")
 
     # Step 2: Hybrid retrieval 
-    print("  [1/4] Retrieving candidates...")
-    candidates = retrieve(search_query, domain=domain, top_k=10)
+    
+    # RUN LANGGRAPH WORKFLOW
+    # --------------------------------------------------
 
-    if not candidates:
-        return {
-            "answer":"No relevant documents found. Please ingest a document first.",
-            "sources": [],
-            "confidence": 0.0,
-            "low_confidence": True,
-            "warning": "No documents ingested.",
-        }
+    print("\nStarting LangGraph workflow...")
 
-    # Step 3: Rerank 
-    print(f"  [2/4] Reranking {len(candidates)} → best {TOP_N_AFTER_RERANK}...")
-    top_chunks = rerank(question, candidates, top_n=TOP_N_AFTER_RERANK)
+    result = rag_graph.invoke({
+        "question": question,
+        "domain": domain,
+        "history": history,
+        "search_query": search_query
+    })
 
-    # Step 4: Build prompt with history + call LLM 
-    print("  [3/4] Generating answer with conversation context...")
-    prompt = _build_prompt(question, top_chunks, domain, history)
-    answer_text = _call_llm(prompt)
+    confidence = result.get("confidence", {})
 
-    print(f"  Answer: {answer_text[:100]}...")
-
-    # Step 5: Hallucination check 
-    print("  [4/4] Checking answer quality...")
-    confidence = _check_hallucination(answer_text, top_chunks, domain)
-
-    status = "✅ grounded" if not confidence["low_confidence"] else "⚠  low confidence"
-    print(f"  Confidence: {confidence['score']} — {status}")
+    print(f"\nAnswer: {result['answer'][:100]}...")
 
     return {
-        "answer": answer_text,
-        "sources": top_chunks,
-        "confidence": confidence["score"],
-        "low_confidence": confidence["low_confidence"],
-        "warning": confidence["warning"],
+        "answer": result["answer"],
+        "sources": result.get("top_chunks", []),
+        "confidence": confidence.get("score", 0.0),
+        "low_confidence": confidence.get("low_confidence", True),
+        "warning": confidence.get("warning")
     }
-
 
 # Run from terminal 
 if __name__ == "__main__":
