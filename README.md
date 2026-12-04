@@ -29,13 +29,23 @@ A conversational AI system that answers questions from medical and legal PDF doc
 ```
 PDF → Parse → Chunk → Embed → Store
                                  ↓
-Question → Search (Vector + BM25) → Rerank → LLM → Cited Answer
+Question → LangGraph Workflow
+                ↓
+          Retrieve (Vector + BM25)
+                ↓
+             Rerank
+                ↓
+          Generate Answer
+                ↓
+          Quality Check
+                ↓
+          Cited Answer
 ```
 
 1. **Ingestion** — PDF is parsed, split into chunks, and stored in ChromaDB + BM25 index
-2. **Retrieval** — Question is searched using both vector similarity and keyword matching
-3. **Reranking** — Cross-encoder picks the best 4 chunks from the top 10
-4. **Answer** — LLM reads those 4 chunks and answers with citations
+2. **Retrieval** —Hybrid search combines vector similarity and BM25 keyword matching.
+3. **Reranking** — Cross-encoder reranks the retrieved candidates and selects the top 10 chunks.
+4. **Answer** — LangGraph orchestrates the workflow to generate document-grounded answers using an LLM.
 5. **Hallucination check** — Flags if the answer is not grounded in the document
 
 ---
@@ -58,7 +68,7 @@ Question → Search (Vector + BM25) → Rerank → LLM → Cited Answer
 rag-doc-qa/
 ├── ingest.py       # Parse PDF, create chunks, build search indexes
 ├── retriever.py    # Hybrid BM25 + vector search with RRF fusion
-├── qa.py           # Rerank, call LLM, check hallucination
+├── qa.py           # LangGraph workflow for retrieval, reranking,call LLM, check hallucination
 ├── app.py          # Streamlit UI
 ├── requirements.txt
 └── .env.example
