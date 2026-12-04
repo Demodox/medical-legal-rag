@@ -52,11 +52,12 @@ Question → LangGraph Workflow
 
 ## Tech Stack
 
+- **Orchestration** — LangGraph (stateful RAG workflow)
 - **Embeddings** — sentence-transformers (all-MiniLM-L6-v2)
 - **Vector store** — ChromaDB
 - **Keyword search** — BM25 (rank-bm25)
 - **Reranker** — CrossEncoder (ms-marco-MiniLM-L-6-v2)
-- **LLM** — Gemini 2.0 Flash (primary) + Groq Llama 3.3 70B (fallback)
+- **LLM** — Gemini 2.0 Flash + Groq
 - **UI** — Streamlit
 - **PDF parsing** — PyMuPDF
 
